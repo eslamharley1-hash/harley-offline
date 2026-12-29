@@ -19,44 +19,73 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME/platforms" || true
-          ls "$ANDROID_HOME/build-tools" || true
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Prepare signing key
+      # مفيش بناء من غير مفتاح التوقيع الحقيقي: بناء بمفتاح عابر مش بيتثبت على أي موبايل
+      - name: Require signing key
         run: |
-          if [ -n "${{ secrets.SIGNING_KEY_BASE64 }}" ]; then
-            echo "${{ secrets.SIGNING_KEY_BASE64 }}" | base64 -d > harley.jks
-            echo "التوقيع: مفتاح المشروع من الأسرار"
-          else
-            keytool -genkeypair -keystore harley.jks -alias harley -keyalg RSA -keysize 2048 \
-              -validity 10000 -storepass harley2026 -keypass harley2026 \
-              -dname "CN=Harley Offline, OU=Harley, O=Harley, L=Cairo, C=EG"
-            echo "التوقيع: مفتاح مؤقت من الوركفلو"
+          if [ -z "${{ secrets.SIGNING_KEY_BASE64 }}" ]; then
+            echo "::error::SIGNING_KEY_BASE64 مش موجود — مش هبني APK بمفتاح عابر."
+            exit 1
           fi
+
+      - name: Unpack signing key
+        run: |
+          echo "${{ secrets.SIGNING_KEY_BASE64 }}" | base64 -d > /tmp/signing.tar.gz
+          tar xzf /tmp/signing.tar.gz -C .
+          test -f harley.jks || { echo "::error::مفيش harley.jks جوه السر"; exit 1; }
+          if [ -f signing.properties ]; then
+            echo "HARLEY_STORE_PASSWORD=$(grep '^storePassword=' signing.properties | cut -d= -f2-)" >> $GITHUB_ENV
+            echo "HARLEY_KEY_PASSWORD=$(grep '^keyPassword=' signing.properties | cut -d= -f2-)" >> $GITHUB_ENV
+            echo "HARLEY_KEY_ALIAS=$(grep '^keyAlias=' signing.properties | cut -d= -f2-)" >> $GITHUB_ENV
+          fi
+
+      - name: Read version
+        run: |
+          VN=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
+          VC=$(grep -oP 'versionCode \K[0-9]+' app/build.gradle)
+          echo "VN=$VN" >> $GITHUB_ENV
+          echo "VC=$VC" >> $GITHUB_ENV
+          echo "version $VN ($VC)"
 
       - name: Build release APK
         run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Stage APK and update manifest
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/harley-offline-$VN.apk"
+          SHA=$(sha256sum "dist/harley-offline-$VN.apk" | cut -d' ' -f1)
+          SIZE=$(stat -c%s "dist/harley-offline-$VN.apk")
+          cat > dist/update.json <<JSON
+          {
+            "versionCode": $VC,
+            "versionName": "$VN",
+            "apk": "https://github.com/${{ github.repository }}/releases/download/v$VN/harley-offline-$VN.apk",
+            "sha256": "$SHA",
+            "size": $SIZE,
+            "notes": "نسخة $VN"
+          }
+          JSON
+          cat dist/update.json
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: harley-offline-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: dist/harley-offline-*.apk
 
-      - name: Publish build artifact to release
+      - name: Publish release
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: HARLEY OFFLINE build ${{ github.run_number }}
-          body: "بناء تلقائي من جيت هاب"
-          files: app/build/outputs/apk/release/*.apk
+          tag_name: v${{ env.VN }}
+          name: HARLEY OFFLINE v${{ env.VN }}
+          body: "بناء تلقائي من جيت هاب — نسخة ${{ env.VN }}"
+          files: |
+            dist/harley-offline-${{ env.VN }}.apk
+            dist/update.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -17,7 +17,7 @@ import java.net.URL
 object Updater {
 
     // سيبه فاضي لحد ما يبقى فيه لينك مستضاف. لو فاضي، الأبديتر مش بيعمل أي حاجة.
-    const val MANIFEST_URL = "https://vxendgwnvowcsajuwdyh.supabase.co/storage/v1/object/public/app-releases/harley-offline/manifest.json"
+    const val MANIFEST_URL = "https://github.com/eslamharley1-hash/harley-offline/releases/latest/download/update.json"
 
     fun hasNetwork(ctx: Context): Boolean {
         return try {

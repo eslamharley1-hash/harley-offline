@@ -11,16 +11,16 @@ android {
         applicationId "com.harley.offline"
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName "1.5"
+        versionCode 7
+        versionName "1.6"
     }
 
     signingConfigs {
         release {
-            storeFile file("../harley.jks")
-            storePassword "harley2026"
-            keyAlias "harley"
-            keyPassword "harley2026"
+            storeFile file(System.getenv("HARLEY_STORE_FILE") ?: "../harley.jks")
+            storePassword System.getenv("HARLEY_STORE_PASSWORD")
+            keyAlias System.getenv("HARLEY_KEY_ALIAS") ?: "harley"
+            keyPassword System.getenv("HARLEY_KEY_PASSWORD")
             enableV1Signing true
             enableV2Signing true
         }
