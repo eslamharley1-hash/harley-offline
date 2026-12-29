@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#07070A</color>
+    <color name="bar">#0E0E14</color>
+    <color name="text">#F2F2F5</color>
+    <color name="dim">#8B8B96</color>
+    <color name="gold">#E7C36A</color>
+    <color name="red">#C8102E</color>
+    <color name="bubble_mine">#B3122E</color>
+    <color name="bubble_other">#1B1B22</color>
+    <color name="input_bg">#14141A</color>
+    <color name="icon_bg">#07070A</color>
+</resources>
