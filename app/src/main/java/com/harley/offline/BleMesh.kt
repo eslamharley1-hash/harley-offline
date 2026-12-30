@@ -92,6 +92,7 @@ class BleMesh(
     private val connecting = HashSet<String>()
     private val subscribed = HashSet<String>()
     private val phyBlockedAddrs = HashSet<String>()
+    private val clientIds = HashMap<String, String>()
     private val outbox = HashMap<String, ArrayDeque<ByteArray>>()
     private var scanMode = -1
     private val handler = Handler(Looper.getMainLooper())
