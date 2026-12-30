@@ -50,6 +50,9 @@ class BleMesh(
         val RX: UUID = UUID.fromString("6f1c9a11-5b1e-4f7a-9e0d-1a2b3c4d5e6f")
         val TX: UUID = UUID.fromString("6f1c9a12-5b1e-4f7a-9e0d-1a2b3c4d5e6f")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        // الوصلة لازم تعيش كام مللي قبل ما نكتب فيها
+        const val STABLE_MS = 1200L
     }
 
     class Peer(val id: String) {
@@ -63,8 +66,13 @@ class BleMesh(
         var rssi: Int = 0
         var phy: String = "1M"
         var lastSeen: Long = 0
-        val queue = ArrayDeque<ByteArray>()
         var writing = false
+        // الوصلة تبقى جاهزة للكتابة بعد ما الإشعارات تتفتح والوصلة تستقر
+        var notifyReady = false
+        var connectedAt = 0L
+        var phyBlocked = false
+        var phyAskedAt = 0L
+        var retryQueued = false
     }
 
     private class Assembler {
@@ -82,6 +90,10 @@ class BleMesh(
     private val failCount = HashMap<String, Int>()
     private val nextTry = HashMap<String, Long>()
     private val connecting = HashSet<String>()
+    private val subscribed = HashSet<String>()
+    private val phyBlockedAddrs = HashSet<String>()
+    private val outbox = HashMap<String, ArrayDeque<ByteArray>>()
+    private var scanMode = -1
     private val handler = Handler(Looper.getMainLooper())
 
     private var server: BluetoothGattServer? = null
@@ -89,7 +101,6 @@ class BleMesh(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var scanner: BluetoothLeScanner? = null
     private var scanCb1: ScanCallback? = null
-    private var scanCb2: ScanCallback? = null
     private var running = false
     var advStarted = false
     var advError = -1
@@ -119,13 +130,7 @@ class BleMesh(
     fun stop() {
         running = false
         handler.removeCallbacksAndMessages(null)
-        try {
-            val cb1 = scanCb1
-            if (cb1 != null) scanner?.stopScan(cb1)
-            val cb2 = scanCb2
-            if (cb2 != null) scanner?.stopScan(cb2)
-        } catch (e: Exception) {
-        }
+        stopScan()
         stopAdvertising()
         try {
             for (p in peers.values) {
@@ -256,10 +261,11 @@ class BleMesh(
         }
     }
 
-    private fun startScanning() {
+    private fun startScanning(mode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY) {
         val adapter = manager.adapter ?: return
-        scanner = adapter.bluetoothLeScanner
-        val sc = scanner ?: return
+        val sc = adapter.bluetoothLeScanner
+        scanner = sc
+        if (sc == null) return
 
         // بحث واحد بس — تشغيل بحثين ورا بعض على نفس السكانر سلوكه مختلف بين الأجهزة
         val cb = object : ScanCallback() {
@@ -281,16 +287,44 @@ class BleMesh(
         scanCb1 = cb
         try {
             val st = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(mode)
                 .build()
             sc.startScan(null, st, cb)
             scanStarted = true
-            Diag.scanning = "شغال (بدون فلتر)"
+            scanMode = mode
+            Diag.scanning = if (mode == ScanSettings.SCAN_MODE_BALANCED) "شغال (موفّر — فيه وصلة)" else "شغال (بدون فلتر)"
         } catch (e: Exception) {
+            scanStarted = false
+            scanMode = -1
             Diag.scanning = "فشل: " + e.message
             Diag.lastError = "startScan: " + e.message
             listener.onLog("البحث فشل: " + e.message)
         }
+    }
+
+    private fun stopScan() {
+        try {
+            val cb = scanCb1
+            if (cb != null) scanner?.stopScan(cb)
+        } catch (e: Exception) {
+        }
+        scanCb1 = null
+        scanStarted = false
+        scanMode = -1
+    }
+
+    // البحث بيبقى خفيف وهو متوصل: البحث السريع وقت الوصلة بيكسرها على أجهزة كتير
+    private fun applyScanMode() {
+        if (!running) return
+        val want = if (peers.isEmpty()) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_BALANCED
+        if (scanStarted && scanMode == want) return
+        stopScan()
+        startScanning(want)
+    }
+
+    private fun peersChanged() {
+        listener.onPeersChanged()
+        applyScanMode()
     }
 
     fun heardCount(windowMs: Long): Int {
@@ -345,6 +379,8 @@ class BleMesh(
         }
 
         if (byAddress.containsKey(address) || connecting.contains(address)) return
+        // الطرف التاني فاتح وصلة بينا خلاص — مش محتاجين وصلة تانية لنفس الجهاز
+        if (serverDevices.containsKey(address)) return
 
         // واحد بس اللي يبدأ الاتصال
         if (myId < identity) return
@@ -356,6 +392,7 @@ class BleMesh(
 
         connecting.add(address)
         pending[address] = peerId
+        clientIds[address] = peerId
         listener.onLog("لقيت جهاز · RSSI " + result.rssi + " · بتصل بيه")
         try {
             result.device.connectGatt(ctx, false, clientCallback, BluetoothDevice.TRANSPORT_LE)
@@ -402,19 +439,34 @@ class BleMesh(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val address = gatt.device.address
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                Diag.lastLink = "متوصل · بنجهّز الخدمات"
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Diag.lastLink = "متوصل بحالة " + statusName(status)
+                }
                 try {
-                    gatt.requestMtu(517)
+                    if (!gatt.discoverServices()) {
+                        Diag.lastLink = "discoverServices رجع false"
+                        listener.onLog("discoverServices رجع false")
+                        gatt.disconnect()
+                    }
                 } catch (e: Exception) {
+                    Diag.lastLink = "discoverServices: " + e.message
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connecting.remove(address)
+                clientIds.remove(address)
                 if (status != BluetoothGatt.GATT_SUCCESS) onConnectFailed(address)
                 val id = byAddress.remove(address)
                 if (id != null) {
-                    peers.remove(id)
-                    listener.onPeersChanged()
-                    listener.onLog("اتفصل جهاز")
+                    val p = peers.remove(id)
+                    if (p != null && p.phyAskedAt > 0 && System.currentTimeMillis() - p.phyAskedAt < 3000) {
+                        phyBlockedAddrs.add(address)
+                        listener.onLog("الـ PHY قطع الوصلة — مش هطلبه تاني للجهاز ده")
+                    }
+                    peersChanged()
                 }
+                Diag.lastLink = "فصل · " + statusName(status)
+                listener.onLog("اتفصل · " + statusName(status))
                 try {
                     gatt.close()
                 } catch (e: Exception) {
@@ -423,21 +475,14 @@ class BleMesh(
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            val id = pending[gatt.device.address]
+            val id = byAddress[gatt.device.address]
             val p = if (id != null) peers[id] else null
-            if (p != null) p.mtu = mtu
-            try {
-                gatt.setPreferredPhy(
-                    BluetoothDevice.PHY_LE_CODED,
-                    BluetoothDevice.PHY_LE_CODED,
-                    BluetoothDevice.PHY_OPTION_S8
-                )
-            } catch (e: Exception) {
+            if (p != null) {
+                p.mtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
+                listener.onLog("MTU " + p.mtu + " · " + statusName(status))
             }
-            try {
-                gatt.discoverServices()
-            } catch (e: Exception) {
-            }
+            Diag.lastMtu = mtu.toString() + " · " + statusName(status)
+            requestPhyLater(gatt)
         }
 
         override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
@@ -447,23 +492,64 @@ class BleMesh(
                 if (p != null) {
                     p.phy = if (rxPhy == BluetoothDevice.PHY_LE_CODED) "Coded" else "1M"
                     listener.onRssi(id, p.rssi, p.phy)
-                    listener.onLog("الوصلة بقت " + p.phy)
+                    listener.onLog("الوصلة بقت " + p.phy + " · " + statusName(status))
                 }
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             val address = gatt.device.address
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                listener.onLog("الخدمات فشلت · " + statusName(status))
+                Diag.lastLink = "الخدمات فشلت · " + statusName(status)
+                try {
+                    gatt.disconnect()
+                } catch (e: Exception) {
+                }
+                return
+            }
             val knownId = pending[address]
             val peerId = if (knownId.isNullOrEmpty()) "tmp-" + address else knownId
             val svc = gatt.getService(SERVICE)
             if (svc == null) {
                 listener.onLog("الخدمة مش موجودة عند الطرف التاني")
+                try {
+                    gatt.disconnect()
+                } catch (e: Exception) {
+                }
                 return
             }
             val tx = svc.getCharacteristic(TX)
             val rx = svc.getCharacteristic(RX)
-            if (tx == null || rx == null) return
+            if (tx == null || rx == null) {
+                listener.onLog("خصائص الخدمة ناقصة عند الطرف التاني")
+                try {
+                    gatt.disconnect()
+                } catch (e: Exception) {
+                }
+                return
+            }
+
+            // لو الطرف التاني فاتح وصلة بينا في نفس الوقت، واحدة بس تفضل:
+            // اللي بدأها صاحب المعرّف الأكبر
+            val incoming = serverDevices[address]
+            if (incoming != null) {
+                if (myId < peerId) {
+                    listener.onLog("سايب الوصلة للطرف التاني")
+                    connecting.remove(address)
+                    try {
+                        gatt.disconnect()
+                        gatt.close()
+                    } catch (e: Exception) {
+                    }
+                    return
+                }
+                try {
+                    server?.cancelConnection(incoming)
+                } catch (e: Exception) {
+                }
+                serverDevices.remove(address)
+            }
 
             var p = peers[peerId]
             if (p == null) {
@@ -472,24 +558,50 @@ class BleMesh(
             }
             p.address = address
             p.gatt = gatt
-            p.mtu = 185
+            p.mtu = 23
+            p.connectedAt = System.currentTimeMillis()
+            p.notifyReady = false
+            p.phyBlocked = phyBlockedAddrs.contains(address)
             p.lastSeen = System.currentTimeMillis()
             byAddress[address] = peerId
             connecting.remove(address)
 
+            // الإشعارات الأول وبعدها الـ hello: أندرويد ما بيسمحش بعمليتين GATT ورا بعض
             try {
                 gatt.setCharacteristicNotification(tx, true)
                 val d = tx.getDescriptor(CCCD)
-                if (d != null) {
+                if (d == null) {
+                    listener.onLog("مفيش CCCD في الخدمة")
+                    sendHello(p)
+                } else {
                     d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    gatt.writeDescriptor(d)
+                    if (!gatt.writeDescriptor(d)) {
+                        listener.onLog("كتابة CCCD رجعت false")
+                        sendHello(p)
+                    }
                 }
             } catch (e: Exception) {
+                listener.onLog("الإشعارات فشلت: " + e.message)
+                sendHello(p)
             }
-
-            sendHello(p)
-            listener.onPeersChanged()
+            peersChanged()
             listener.onLog("اتوصلت بجهاز · " + peerId)
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            val address = gatt.device.address
+            val id = byAddress[address]
+            val p = if (id != null) peers[id] else null
+            Diag.lastNotify = statusName(status)
+            if (p != null) {
+                p.notifyReady = status == BluetoothGatt.GATT_SUCCESS
+                listener.onLog("الإشعارات · " + statusName(status))
+            }
+            try {
+                if (!gatt.requestMtu(517)) Diag.lastMtu = "الطلب رجع false"
+            } catch (e: Exception) {
+            }
+            if (p != null) sendHello(p)
         }
 
         override fun onCharacteristicChanged(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
@@ -512,8 +624,7 @@ class BleMesh(
         override fun onCharacteristicWrite(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
             val id = byAddress[gatt.device.address] ?: return
             val p = peers[id] ?: return
-            p.writing = false
-            writeNext(p)
+            finishWrite(p, status)
         }
     }
 
@@ -524,14 +635,17 @@ class BleMesh(
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 serverDevices[device.address] = device
+                listener.onLog("حد اتوصل بينا · " + statusName(status))
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 serverDevices.remove(device.address)
+                subscribed.remove(device.address)
                 val id = byAddress.remove(device.address)
                 if (id != null) {
                     peers.remove(id)
-                    listener.onPeersChanged()
-                    listener.onLog("جهاز فصل")
+                    peersChanged()
                 }
+                Diag.lastLink = "سيرفر فصل · " + statusName(status)
+                listener.onLog("جهاز فصل · " + statusName(status))
             }
         }
 
@@ -564,6 +678,17 @@ class BleMesh(
             offset: Int,
             value: ByteArray?
         ) {
+            if (descriptor.uuid == CCCD) {
+                val on = value != null && value.isNotEmpty() && value[0].toInt() != 0
+                if (on) subscribed.add(device.address) else subscribed.remove(device.address)
+                val id = byAddress[device.address]
+                val p = if (id != null) peers[id] else null
+                if (p != null) {
+                    p.notifyReady = on
+                    if (on) writeNext(p)
+                }
+                Diag.lastNotify = "الطرف التاني " + (if (on) "فعّل" else "قفل") + " الإشعارات"
+            }
             if (responseNeeded) {
                 try {
                     server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, value)
@@ -575,8 +700,7 @@ class BleMesh(
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
             val id = byAddress[device.address] ?: return
             val p = peers[id] ?: return
-            p.writing = false
-            writeNext(p)
+            finishWrite(p, status)
         }
     }
 
@@ -613,12 +737,31 @@ class BleMesh(
             val name = o.optString("n")
             if (id.isEmpty() || id == myId) return
             val tmp = peers.remove("tmp-" + address)
-            byAddress[address] = id
-            var p = peers[id]
-            if (p != null && p.address.isNotEmpty() && p.address != address && p.gatt != null) {
-                // عندنا اتصال عميل بالفعل بالجهاز ده: الاتصال الجديد مكرر
-                return
+            val existing = peers[id]
+            var keepClient = existing != null && existing.gatt != null
+            if (keepClient) {
+                // عندنا وصلة عميل بالجهاز ده، والطرف التاني فاتح وصلة تانية.
+                // اللي بدأها صاحب المعرّف الأكبر هي اللي تفضل
+                if (myId > id) {
+                    val dev = serverDevices[address]
+                    if (dev != null) {
+                        try {
+                            server?.cancelConnection(dev)
+                        } catch (e: Exception) {
+                        }
+                        serverDevices.remove(address)
+                    }
+                } else {
+                    try {
+                        existing?.gatt?.disconnect()
+                        existing?.gatt?.close()
+                    } catch (e: Exception) {
+                    }
+                    peers.remove(id)
+                    keepClient = false
+                }
             }
+            var p = peers[id]
             if (p == null) {
                 p = Peer(id)
                 peers[id] = p
@@ -627,16 +770,28 @@ class BleMesh(
             p.name = name
             p.rank = o.optString("r")
             p.isOwner = o.optBoolean("o")
-            if (p.gatt == null && tmp != null) {
-                p.gatt = tmp.gatt
-                p.mtu = tmp.mtu
-                p.phy = tmp.phy
+            if (!keepClient) {
+                if (tmp != null && tmp.gatt != null) {
+                    p.gatt = tmp.gatt
+                    p.notifyReady = tmp.notifyReady
+                    p.connectedAt = tmp.connectedAt
+                    p.mtu = tmp.mtu
+                    p.phy = tmp.phy
+                } else {
+                    p.gatt = null
+                    p.device = serverDevices[address]
+                    p.notifyReady = subscribed.contains(address)
+                    if (p.connectedAt == 0L) p.connectedAt = System.currentTimeMillis()
+                }
             }
-            p.device = serverDevices[address]
             p.lastSeen = System.currentTimeMillis()
+            byAddress[address] = id
             Diag.peersSummary = peers.size.toString() + " جهاز"
-            listener.onPeersChanged()
+            peersChanged()
             listener.onLog("عرفت جهاز: " + name)
+            // الطرف اللي بدأ الاتصال ما بيعرفش اسمنا غير لما نرد عليه بالـ hello
+            if (p.gatt == null) sendHello(p)
+            writeNext(p)
             return
         }
         val id = byAddress[address] ?: return
@@ -688,10 +843,14 @@ class BleMesh(
         sendTo(p, o.toString().toByteArray(Charsets.UTF_8))
     }
 
+    private fun queueOf(id: String): ArrayDeque<ByteArray> =
+        outbox.getOrPut(id) { ArrayDeque<ByteArray>() }
+
     private fun sendTo(p: Peer, data: ByteArray) {
         val chunkSize = maxOf(20, p.mtu - 5)
         val total = (data.size + chunkSize - 1) / chunkSize
         if (total > 255) return
+        val q = queueOf(p.id)
         var i = 0
         while (i < total) {
             val start = i * chunkSize
@@ -700,18 +859,48 @@ class BleMesh(
             chunk[0] = i.toByte()
             chunk[1] = total.toByte()
             System.arraycopy(data, start, chunk, 2, end - start)
-            p.queue.add(chunk)
+            q.add(chunk)
             i++
         }
-        if (!p.writing) writeNext(p)
+        writeNext(p)
+    }
+
+    private fun linkReady(p: Peer): Boolean {
+        if (!p.notifyReady) return false
+        if (p.gatt == null && p.device == null) return false
+        return System.currentTimeMillis() - p.connectedAt >= STABLE_MS
+    }
+
+    private fun retryLater(p: Peer, ms: Long) {
+        if (p.retryQueued) return
+        p.retryQueued = true
+        handler.postDelayed({
+            p.retryQueued = false
+            writeNext(p)
+        }, ms)
+    }
+
+    private fun finishWrite(p: Peer, status: Int) {
+        if (status == BluetoothGatt.GATT_SUCCESS) {
+            outbox[p.id]?.poll()
+            Diag.lastWrite = "تمام"
+        } else {
+            Diag.lastWrite = "فشلت · " + statusName(status)
+            listener.onLog("كتابة فشلت · " + statusName(status))
+        }
+        p.writing = false
+        writeNext(p)
     }
 
     private fun writeNext(p: Peer) {
-        val chunk = p.queue.poll()
-        if (chunk == null) {
-            p.writing = false
+        if (p.writing) return
+        val q = outbox[p.id] ?: return
+        if (q.isEmpty()) return
+        if (!linkReady(p)) {
+            retryLater(p, 400)
             return
         }
+        val chunk = q.peek() ?: return
         p.writing = true
         val g = p.gatt
         if (g != null) {
@@ -719,6 +908,7 @@ class BleMesh(
             val rx = svc?.getCharacteristic(RX)
             if (rx == null) {
                 p.writing = false
+                retryLater(p, 400)
                 return
             }
             rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
@@ -728,7 +918,11 @@ class BleMesh(
             } catch (e: Exception) {
                 false
             }
-            if (!ok) p.writing = false
+            if (!ok) {
+                p.writing = false
+                Diag.lastWrite = "الطلب نفسه رجع false"
+                retryLater(p, 600)
+            }
             return
         }
         val dev = p.device
@@ -737,13 +931,50 @@ class BleMesh(
             try {
                 tx.value = chunk
                 val ok = server?.notifyCharacteristicChanged(dev, tx, false)
-                if (ok != true) p.writing = false
+                if (ok != true) {
+                    p.writing = false
+                    retryLater(p, 600)
+                }
             } catch (e: Exception) {
                 p.writing = false
+                retryLater(p, 600)
             }
             return
         }
         p.writing = false
+    }
+
+    // طلب Coded PHY بيتبعت بعد ما الوصلة تستقر، ولو قطعها بنسيبها 1M للجهاز ده
+    private fun requestPhyLater(gatt: BluetoothGatt) {
+        val address = gatt.device.address
+        if (phyBlockedAddrs.contains(address)) return
+        handler.postDelayed({
+            if (!running) return@postDelayed
+            val id = byAddress[address] ?: return@postDelayed
+            val p = peers[id] ?: return@postDelayed
+            if (p.phyBlocked || p.gatt == null) return@postDelayed
+            p.phyAskedAt = System.currentTimeMillis()
+            try {
+                gatt.setPreferredPhy(
+                    BluetoothDevice.PHY_LE_CODED,
+                    BluetoothDevice.PHY_LE_CODED,
+                    BluetoothDevice.PHY_OPTION_S8
+                )
+            } catch (e: Exception) {
+                p.phyBlocked = true
+            }
+        }, 2500)
+    }
+
+    private fun statusName(status: Int): String = when (status) {
+        0 -> "تمام (0)"
+        8 -> "مهلة الاتصال (8)"
+        19 -> "الطرف التاني قفل الوصلة (19)"
+        22 -> "المحمول قفل الوصلة (22)"
+        133 -> "خطأ GATT عام (133)"
+        147 -> "فشل تسجيل الخدمة (147)"
+        257 -> "الجهاز مش موجود (257)"
+        else -> "كود " + status
     }
 
     private fun hexToBytes(hex: String): ByteArray {

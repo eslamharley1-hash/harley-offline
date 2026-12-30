@@ -31,16 +31,44 @@ jobs:
             exit 1
           fi
 
+      # السر ممكن يكون tar.gz فيه harley.jks + signing.properties، أو keystore خام.
+      # كلمات السر بتتقري من signing.properties أو من أسرار لوحدها، وعمرها ما بتتكتب في الريبو.
       - name: Unpack signing key
+        env:
+          STORE_PW_SECRET: ${{ secrets.HARLEY_STORE_PASSWORD }}
+          KEY_PW_SECRET: ${{ secrets.HARLEY_KEY_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.HARLEY_KEY_ALIAS }}
         run: |
-          echo "${{ secrets.SIGNING_KEY_BASE64 }}" | base64 -d > /tmp/signing.tar.gz
-          tar xzf /tmp/signing.tar.gz -C .
-          test -f harley.jks || { echo "::error::مفيش harley.jks جوه السر"; exit 1; }
-          if [ -f signing.properties ]; then
-            echo "HARLEY_STORE_PASSWORD=$(grep '^storePassword=' signing.properties | cut -d= -f2-)" >> $GITHUB_ENV
-            echo "HARLEY_KEY_PASSWORD=$(grep '^keyPassword=' signing.properties | cut -d= -f2-)" >> $GITHUB_ENV
-            echo "HARLEY_KEY_ALIAS=$(grep '^keyAlias=' signing.properties | cut -d= -f2-)" >> $GITHUB_ENV
+          set -e
+          echo "${{ secrets.SIGNING_KEY_BASE64 }}" | base64 -d > /tmp/signing.bin
+          if tar tzf /tmp/signing.bin > /dev/null 2>&1; then
+            echo "السر فيه tar.gz"
+            tar xzf /tmp/signing.bin -C .
+          else
+            echo "السر فيه keystore خام"
+            cp /tmp/signing.bin harley.jks
           fi
+          rm -f /tmp/signing.bin
+          test -f harley.jks || { echo "::error::مفيش harley.jks جوه السر"; exit 1; }
+
+          STORE_PW="$STORE_PW_SECRET"
+          KEY_PW="$KEY_PW_SECRET"
+          ALIAS="$KEY_ALIAS_SECRET"
+          if [ -f signing.properties ]; then
+            STORE_PW=$(grep '^storePassword=' signing.properties | cut -d= -f2-)
+            KEY_PW=$(grep '^keyPassword=' signing.properties | cut -d= -f2-)
+            ALIAS=$(grep '^keyAlias=' signing.properties | cut -d= -f2-)
+            rm -f signing.properties
+          fi
+          if [ -z "$STORE_PW" ] || [ -z "$KEY_PW" ]; then
+            echo "::error::كلمات سر المفتاح مش موجودة (HARLEY_STORE_PASSWORD / HARLEY_KEY_PASSWORD)"
+            exit 1
+          fi
+          {
+            echo "HARLEY_STORE_PASSWORD=$STORE_PW"
+            echo "HARLEY_KEY_PASSWORD=$KEY_PW"
+            echo "HARLEY_KEY_ALIAS=${ALIAS:-harley}"
+          } >> $GITHUB_ENV
 
       - name: Read version
         run: |
@@ -70,6 +98,26 @@ jobs:
           }
           JSON
           cat dist/update.json
+
+      # لازم نفس شهادة التوقيع، وإلا التحديث مش هيتثبت فوق النسخة اللي على الموبايل
+      - name: Verify signing certificate
+        run: |
+          APKS=$(ls $ANDROID_HOME/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          if [ -z "$APKS" ]; then
+            echo "::warning::مفيش apksigner — فحص الشهادة اتخطى"
+            exit 0
+          fi
+          OUT=$("$APKS" verify --print-certs "dist/harley-offline-$VN.apk" 2>/dev/null || true)
+          FP=$(echo "$OUT" | grep -i 'SHA-256 digest' | head -1 | sed 's/.*: *//' | tr -d ':' | tr 'A-F' 'a-f')
+          echo "cert sha256: $FP"
+          if [ -z "$FP" ]; then
+            echo "::warning::مش قادر أقرأ بصمة الشهادة"
+            exit 0
+          fi
+          if [ "$FP" != "ac09cb8eaf1e7de60740f4db618c652d715da08dbafd0fafc13bb2305edbc0bf" ]; then
+            echo "::error::الشهادة اتغيرت — مش هنشر نسخة مش هتتثبت"
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

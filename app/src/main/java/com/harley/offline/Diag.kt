@@ -13,6 +13,11 @@ object Diag {
     var peersSummary = "-"
     var heardNow = "0"
     var lastError = "-"
+    // آخر سبب لقطع الوصلة وكود الحالة — ده اللي بيقول ليه الوصلة بتقع
+    var lastLink = "-"
+    var lastMtu = "-"
+    var lastNotify = "-"
+    var lastWrite = "-"
     var scanCount = 0
     private val dump = ArrayList<String>()
 
@@ -62,6 +67,10 @@ object Diag {
         sb.append("UUID الخدمة: ").append(serviceUuid).append("\n\n")
         sb.append("الأجهزة المتوصلة: ").append(peersSummary).append("\n")
         sb.append("اتسمع في البحث: ").append(heardNow).append("\n\n")
+        sb.append("آخر وصلة: ").append(lastLink).append("\n")
+        sb.append("آخر MTU: ").append(lastMtu).append("\n")
+        sb.append("الإشعارات: ").append(lastNotify).append("\n")
+        sb.append("آخر كتابة: ").append(lastWrite).append("\n\n")
         sb.append("آخر خطأ: ").append(lastError).append("\n")
         return sb.toString()
     }
