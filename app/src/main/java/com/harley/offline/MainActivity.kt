@@ -121,6 +121,9 @@ class MainActivity : AppCompatActivity() {
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
             if (Build.VERSION.SDK_INT >= 33) {
                 list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else {
+                // أندرويد 12 و12L: Wi-Fi Aware محتاج الموقع
+                list.add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
         } else {
             list.add(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -216,10 +219,15 @@ class MainActivity : AppCompatActivity() {
         val n = Mesh.nan?.peerCount() ?: 0
         statusBluetooth.text = "بلوتوث: $b · واي فاي: $n"
         statusLora.text = "لورا: " + Mesh.loraLabel
+        val heard = Mesh.heardCount()
         val total = b + n
         val titleView = findViewById<TextView>(R.id.titleText)
         titleView.text = if (Mesh.myRank.isEmpty()) "هارلي أوفلاين" else "هارلي أوفلاين · " + Mesh.myRank
-        rangeLine.text = if (total == 0) "في المدى دلوقتي: مفيش حد · افتح «التشخيص» من القائمة" else "في المدى دلوقتي: $total جهاز"
+        rangeLine.text = when {
+            total > 0 -> "في المدى: $total متوصل · $heard اتسمع"
+            heard > 0 -> "في المدى: $heard اتسمع بس مش متوصل · افتح «التشخيص»"
+            else -> "في المدى: مفيش حد · افتح «التشخيص»"
+        }
         rangeLine.setTextColor(
             ContextCompat.getColor(
                 this,

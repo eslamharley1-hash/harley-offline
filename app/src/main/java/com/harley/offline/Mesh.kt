@@ -281,6 +281,8 @@ object Mesh {
         notifyUpdate()
     }
 
+    fun heardCount(): Int = ble?.heardCount(30000) ?: 0
+
     fun peers(): List<PeerInfo> {
         val out = ArrayList<PeerInfo>()
         val b = ble

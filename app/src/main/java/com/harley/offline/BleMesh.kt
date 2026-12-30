@@ -78,6 +78,9 @@ class BleMesh(
     private val assemblers = HashMap<String, Assembler>()
     private val pending = HashMap<String, String>()
     private val serverDevices = HashMap<String, BluetoothDevice>()
+    private val heard = HashMap<String, Long>()
+    private val failCount = HashMap<String, Int>()
+    private val nextTry = HashMap<String, Long>()
     private val connecting = HashSet<String>()
     private val handler = Handler(Looper.getMainLooper())
 
@@ -258,8 +261,8 @@ class BleMesh(
         scanner = adapter.bluetoothLeScanner
         val sc = scanner ?: return
 
-        // 1) بحث عادي بدون أي فلتر — ده أبسط شكل وبيشتغل على كل الأجهزة
-        val cb1 = object : ScanCallback() {
+        // بحث واحد بس — تشغيل بحثين ورا بعض على نفس السكانر سلوكه مختلف بين الأجهزة
+        val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
                 if (result != null) handleScan(result)
             }
@@ -275,12 +278,12 @@ class BleMesh(
                 listener.onLog("البحث فشل بكود " + errorCode)
             }
         }
-        scanCb1 = cb1
+        scanCb1 = cb
         try {
-            val s1 = ScanSettings.Builder()
+            val st = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
-            sc.startScan(null, s1, cb1)
+            sc.startScan(null, st, cb)
             scanStarted = true
             Diag.scanning = "شغال (بدون فلتر)"
         } catch (e: Exception) {
@@ -288,27 +291,13 @@ class BleMesh(
             Diag.lastError = "startScan: " + e.message
             listener.onLog("البحث فشل: " + e.message)
         }
+    }
 
-        // 2) بحث موسّع على كل الـ PHY عشان نشوف إعلانات Coded لو حد بيعلن بيها
-        val cb2 = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult?) {
-                if (result != null) handleScan(result)
-            }
-
-            override fun onScanFailed(errorCode: Int) {
-            }
-        }
-        scanCb2 = cb2
-        try {
-            val s2 = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .setLegacy(false)
-                .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
-                .build()
-            sc.startScan(null, s2, cb2)
-        } catch (e: Exception) {
-            listener.onLog("بحث Coded مش مدعوم")
-        }
+    fun heardCount(windowMs: Long): Int {
+        val now = System.currentTimeMillis()
+        var n = 0
+        for (t in heard.values) if (now - t <= windowMs) n++
+        return n
     }
 
     private fun handleScan(result: ScanResult) {
@@ -325,20 +314,24 @@ class BleMesh(
         }
         if (rec == null) return
         val sd = sd0
-        var hasUuid = false
-        val uuids = rec.serviceUuids
-        if (uuids != null) {
-            for (u in uuids) {
-                if (u.uuid == SERVICE) hasUuid = true
-            }
+
+        val address = try {
+            result.device.address
+        } catch (e: Exception) {
+            ""
         }
-        if (sd == null && !hasUuid) return
+        if (address.isEmpty()) return
 
         var peerId = ""
         if (sd != null && sd.size >= 4) peerId = bytesToHex(sd.copyOfRange(0, 4))
         if (peerId == myId) return
 
-        val address = result.device.address
+        // لو مفيش service data: هوية بديلة ثابتة من العنوان، عشان طرف واحد بس اللي يتصل
+        val identity = if (peerId.isNotEmpty()) peerId else "a" + fallbackId(address)
+
+        // أي حاجة اتسمعت بتتسجل، حتى لو الاتصال لسه ما تمّش
+        heard[identity] = System.currentTimeMillis()
+        Diag.heardNow = heardCount(30000).toString()
 
         if (peerId.isNotEmpty()) {
             val known = peers[peerId]
@@ -353,8 +346,13 @@ class BleMesh(
 
         if (byAddress.containsKey(address) || connecting.contains(address)) return
 
-        // لو عارفين المعرّف: واحد بس اللي يبدأ الاتصال (الأكبر)
-        if (peerId.isNotEmpty() && myId < peerId) return
+        // واحد بس اللي يبدأ الاتصال
+        if (myId < identity) return
+
+        // استنى قبل ما تحاول تاني لو فشلت قبل كده
+        val now = System.currentTimeMillis()
+        val wait = nextTry[address] ?: 0L
+        if (now < wait) return
 
         connecting.add(address)
         pending[address] = peerId
@@ -363,8 +361,21 @@ class BleMesh(
             result.device.connectGatt(ctx, false, clientCallback, BluetoothDevice.TRANSPORT_LE)
         } catch (e: Exception) {
             connecting.remove(address)
+            onConnectFailed(address)
             Diag.lastError = "connectGatt: " + e.message
         }
+    }
+
+    private fun fallbackId(address: String): String {
+        val clean = address.replace(":", "").replace("-", "")
+        return if (clean.length >= 6) clean.substring(clean.length - 6) else clean
+    }
+
+    private fun onConnectFailed(address: String) {
+        val f = (failCount[address] ?: 0) + 1
+        failCount[address] = f
+        val backoff = minOf(30000L, 2000L * (1L shl minOf(f, 4)))
+        nextTry[address] = System.currentTimeMillis() + backoff
     }
 
     private fun phyOf(result: ScanResult): String {
@@ -397,6 +408,7 @@ class BleMesh(
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connecting.remove(address)
+                if (status != BluetoothGatt.GATT_SUCCESS) onConnectFailed(address)
                 val id = byAddress.remove(address)
                 if (id != null) {
                     peers.remove(id)

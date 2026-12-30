@@ -11,6 +11,7 @@ object Diag {
     var nanState = "-"
     var gattServer = "-"
     var peersSummary = "-"
+    var heardNow = "0"
     var lastError = "-"
     var scanCount = 0
     private val dump = ArrayList<String>()
@@ -59,7 +60,8 @@ object Diag {
         sb.append("Wi-Fi Aware: ").append(nanState).append("\n\n")
         sb.append("معرّفي: ").append(myId).append("\n")
         sb.append("UUID الخدمة: ").append(serviceUuid).append("\n\n")
-        sb.append("الأجهزة: ").append(peersSummary).append("\n\n")
+        sb.append("الأجهزة المتوصلة: ").append(peersSummary).append("\n")
+        sb.append("اتسمع في البحث: ").append(heardNow).append("\n\n")
         sb.append("آخر خطأ: ").append(lastError).append("\n")
         return sb.toString()
     }
